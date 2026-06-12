@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">Bay Display</string>
+    <string name="send">Send</string>
+    <string name="clear">Clear</string>
+    <string name="string_bay">\BAY</string>
+    <string name="string_sch">\SCH</string>
+    <string name="string_loco">\LOCO</string>
+    <string name="indian_railways_logo">Indian Railways Logo</string>
+    <string name="indian_railways">INDIAN RAILWAYS</string>
+    <string name="skylark_embedded_systems">Skylark Embedded Systems</string>
+    <string name="reg_plot_no_32_a_phase_2_ec_extension">Reg: Plot No 32/A, Phase-2, EC Extension</string>
+    <string name="ecil_x_road_kapra_hyderabad_500062">ECIL X Road, Kapra, Hyderabad - 500062</string>
+    <string name="email_sales_skylarkembeddedsystems_com">Email: sales@skylarkembeddedsystems.com</string>
+    <string name="office_house_no_5_9_main_road_nagaram">Office: House No 5-9, Main Road, Nagaram</string>
+    <string name="hyderabad_500083">Hyderabad - 500083</string>
+    <string name="mobile_91_9059524924">Mobile: +91 9059524924</string>
+    <string name="website_www_skylarkembeddedsystems_com">Website: www.skylarkembeddedsystems.com</string>
+    <string name="saved_wi_fi_devices">SAVED WI-FI DEVICES</string>
+    <string name="grant_location_nearby_wi_fi_permission_to_scan">Grant location / Nearby Wi‑Fi permission to scan.</string>
+</resources>

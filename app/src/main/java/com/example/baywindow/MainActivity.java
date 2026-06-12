@@ -115,7 +115,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String ESP_HOST = "http://192.168.4.1";
 
     /** Options for the "Schedule" (SCH) spinner in Row 2 and Row 3. */
-    private static final String[] SCH_OPTIONS = {"TRI", "Y10", " M1"," IA"," IB"," IC"};
+    private static final String[] SCH_OPTIONS = {"TRI", "Y10", "M1","IA","IB","IC"};
 
     /**
      * Maximum time (in milliseconds) to wait for a Wi-Fi connection before giving up.

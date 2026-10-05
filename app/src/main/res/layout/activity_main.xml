@@ -18,8 +18,7 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:padding="4dp"
-        tools:ignore="ScrollViewSize"
-        >
+        tools:ignore="ScrollViewSize">
 
         <androidx.cardview.widget.CardView
             android:layout_width="match_parent"
@@ -80,7 +79,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1.5"
                 android:minHeight="48dp"
-                android:background="#006400"
+                android:background="@drawable/rounded_green"
                 android:text="Connect &amp; Save Device"
                 android:textColor="#FFFFFF"
                 android:textSize="13sp"
@@ -94,7 +93,7 @@
                 android:layout_weight="1"
                 android:layout_marginStart="8dp"
                 android:minHeight="48dp"
-                android:background="#B22222"
+                android:background="@drawable/rounded_settings"
                 android:text="Settings"
                 android:textColor="#000000"
                 android:textSize="13sp"
@@ -531,7 +530,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:minHeight="48dp"
-                android:background="#002366"
+                android:background="@drawable/rounded_blue"
                 android:text="@string/send"
                 android:textColor="#FFFFFF"
                 android:textSize="16sp" />
@@ -544,7 +543,7 @@
                 android:layout_marginStart="8dp"
                 android:layout_weight="1"
                 android:minHeight="48dp"
-                android:background="#D32F2F"
+                android:background="@drawable/rounded_clear"
                 android:text="@string/clear"
                 android:textColor="#FFFFFF"
                 android:textSize="16sp" />

@@ -9,7 +9,6 @@ package com.example.baywindow;
 //      1. Connect their phone to a Wi-Fi network (usually an ESP32 device's hotspot)
 //      2. Send display data (bay number, loco number, schedule, scroll messages)
 //         to a P10 LED matrix board controlled by an ESP32 microcontroller
-//      3. Control the brightness of the LED board
 //      4. Save/manage Wi-Fi device credentials for quick reconnection
 //
 //  HOW IT COMMUNICATES:
@@ -22,15 +21,12 @@ package com.example.baywindow;
 //    │  Row 2 input fields + spinner         │
 //    │  Row 3 input fields + spinner         │
 //    │  Scroll messages (collapsible)        │
-//    │  Scroll type + Speed spinners         │
-//    │  Brightness slider                    │
+//    │  Scroll type + Speed spinners         │              │
 //    │  Saved Wi-Fi spinner                  │
 //    │  [Send] [Clear] [Wi-Fi] [Connect+Save]│
 //    │  Status indicator (green/red dot)     │
 //    └──────────────────────────────────────┘
 // ─────────────────────────────────────────────────────────────────────────────
-
-import static android.content.ContentValues.TAG;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
@@ -68,6 +64,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.EdgeToEdge;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
@@ -83,209 +81,145 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import android.util.Log;
 
 import okhttp3.Call;
 import okhttp3.Callback;
+import okhttp3.HttpUrl;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 
-
-
-
+@SuppressWarnings("deprecation")
 public class MainActivity extends AppCompatActivity {
 
     // ─────────────────────────────────────────────────────────────────────────
     //  CONSTANTS
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** Key for the SharedPreferences file where all app settings are stored. */
+    private static final String TAG = "MainActivity";
+
     private static final String PREFS = "P10";
 
-    /** Key inside SharedPreferences where the list of saved Wi-Fi devices is stored as JSON. */
     private static final String WIFI_PREF_KEY = "saved_devices";
 
-    /**
-     * The fixed IP address of the ESP32 when it is in Access Point (hotspot) mode.
-     * All HTTP requests go to this address.
-     */
     private static final String ESP_HOST = "http://192.168.4.1";
 
     /** Options for the "Schedule" (SCH) spinner in Row 2 and Row 3. */
-    private static final String[] SCH_OPTIONS = {"TRI", "Y10", "M1","IA","IB","IC"};
+    private static final String[] SCH_OPTIONS = {"TRI","MLY","QLY","HLY","YLY"," SR","30D",
+            "60D","90D"," Y1"," Y2"," Y3"," Y4"," Y5"," Y6"," Y9","Y12","IOH"," IA"," IB"," IC","IC0","TOH"," TI"};
 
-    /**
-     * Maximum time (in milliseconds) to wait for a Wi-Fi connection before giving up.
-     * 10,000 ms = 10 seconds.
-     */
-    private static final int WIFI_CONNECT_TIMEOUT_MS = 6_000;
+    private static final int WIFI_CONNECT_TIMEOUT_MS = 30_000;
 
 
     // ─────────────────────────────────────────────────────────────────────────
     //  NETWORKING & BACKGROUND TASK HELPERS
     // ─────────────────────────────────────────────────────────────────────────
+    private final OkHttpClient http = new OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .addInterceptor(chain -> chain.proceed(
+                    chain.request().newBuilder().header("Connection", "close").build()))
+            .build();
 
-    /** OkHttpClient is used to send all HTTP requests to the ESP32. */
-    private final OkHttpClient http = new OkHttpClient();
-
-    /**
-     * Handler is used to schedule tasks on the main (UI) thread.
-     * Used here to:
-     *   - Periodically check whether the ESP32 is online (every 3 seconds)
-     *   - Enforce the Wi-Fi connection timeout
-     */
     private final Handler handler = new Handler(Looper.getMainLooper());
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  UI REFERENCES — Row 1 (fixed labels)
     // ─────────────────────────────────────────────────────────────────────────
-
-    /** TextViews for Row 1: Bay number, Loco number, and Schedule. */
     private TextView bay, loco, sch;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  UI REFERENCES — Row 2 & Row 3 (editable fields)
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** Row 2: two text fields and a schedule spinner. */
     private EditText edR2C1, edR2C2;
 
-    /** Row 3: two text fields and a schedule spinner. */
     private EditText edR3C1, edR3C2;
 
-    /** Schedule spinners for Row 2 and Row 3. */
     private Spinner spR2C3, spR3C3;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  UI REFERENCES — Scroll Messages (msg1–msg5)
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * Checkboxes: msg1–msg5 are optional messages.
-     * The user ticks a checkbox to include that message in the scroll.
-     */
     private CheckBox cbMsg1, cbMsg2, cbMsg3, cbMsg4, cbMsg5;
 
-    /** EditText fields where the user types optional messages 1–5. */
     private EditText edMsg1, edMsg2, edMsg3, edMsg4, edMsg5;
 
-    /**
-     * A collapsible container (LinearLayout) that wraps msg2–msg5.
-     * Tapping the toggle arrow (▼/▲) shows or hides this section.
-     */
     private LinearLayout layoutMsg2To5;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  UI REFERENCES — Scroll & Speed Controls
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** Spinner to choose scroll direction: NONE, LEFT, or RIGHT. */
     private Spinner spScrollType;
 
-    /** Spinner to choose scroll speed: NONE, SLOW, MEDIUM, or FAST. */
     private Spinner spSpeed;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  UI REFERENCES — Wi-Fi / Status
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** Dropdown (spinner) showing the list of previously saved Wi-Fi devices. */
     private Spinner spSavedDevices;
 
-    /**
-     * Status icon (ImageView) shown on screen:
-     *   GREEN = ESP32 is reachable and responding
-     *   RED   = ESP32 is not reachable
-     */
     private ImageView imgStatus;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  SAVED WI-FI DEVICES — In-memory lists
     // ─────────────────────────────────────────────────────────────────────────
 
-    /** Ordered list of saved Wi-Fi device SSIDs (network names). */
     private final ArrayList<String> savedDeviceNames = new ArrayList<>();
 
-    /**
-     * Maps each SSID to its saved password.
-     */
     private final HashMap<String, String> savedDevicePasswords = new HashMap<>();
 
-    /** Adapter that connects savedDeviceNames to the spSavedDevices spinner on screen. */
     private ArrayAdapter<String> savedDeviceAdapter;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  WI-FI CONNECTION STATE
     // ─────────────────────────────────────────────────────────────────────────
-
-    /** SSID of the Wi-Fi network the phone is currently connected to. Empty string = not connected. */
     private String currentConnectedSsid = "";
 
-    /**
-     * Tracks the last SSID for which a "Connected to X" toast was shown.
-     * Prevents the same toast from being shown repeatedly on every onResume().
-     */
     private String lastToastSsid = "";
 
-    /**
-     * Tracks the last SSID for which a "not saved, tap to add" hint was shown.
-     * Prevents the same hint from appearing repeatedly.
-     */
     private String lastNotSavedHintSsid = "";
 
-    /** True while a Wi-Fi connection attempt is in progress. */
     private boolean isWifiConnecting = false;
 
-    /**
-     * The active network callback for the current Wi-Fi connection.
-     * Must be kept alive while connected — unregistering it drops the connection.
-     * Set to null when not connected.
-     */
     private ConnectivityManager.NetworkCallback activeWifiCallback;
 
-    /**
-     * A delayed task that fires if a Wi-Fi connection hasn't succeeded
-     * within WIFI_CONNECT_TIMEOUT_MS milliseconds.
-     */
     private Runnable wifiConnectTimeoutRunnable;
 
+    private String pendingSaveSsid = null;
+    private String pendingSavePassword = null;
+
+    private Runnable dialogScanRefresh = null;
+
+    private final ActivityResultLauncher<String[]> permissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestMultiplePermissions(),
+                    result -> {
+                        if (dialogScanRefresh != null) dialogScanRefresh.run();
+                    });
 
     // ─────────────────────────────────────────────────────────────────────────
     //  SPINNER INTERACTION FLAGS
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * True on the very first load so the spinner's onItemSelected doesn't
-     * trigger a connection attempt as soon as the list is populated.
-     */
     private boolean isFirstSpinnerLoad = true;
 
-    /**
-     * Temporarily set to true while we are programmatically populating the
-     * saved-device spinner, so item-selected events are ignored.
-     */
     private boolean suppressSpinnerSelection = false;
-
 
     // ─────────────────────────────────────────────────────────────────────────
     //  BACKGROUND STATUS CHECKER
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * A repeating task (Runnable) that pings the ESP32 every 3 seconds
-     * to check whether it is online. The result turns imgStatus green or red.
-     * It is started in onCreate() and stopped in onDestroy().
-     */
+    private volatile boolean statusInFlight = false;
+
     private final Runnable statusChecker = new Runnable() {
         @Override
         public void run() {
@@ -293,7 +227,6 @@ public class MainActivity extends AppCompatActivity {
             handler.postDelayed(this, 3000);  // schedule next check in 3 s
         }
     };
-
 
     // =========================================================================
     //  LIFECYCLE — ACTIVITY CREATION
@@ -313,41 +246,29 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
 
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);               // draws behind system bars
-        setContentView(R.layout.activity_main); // load the XML layout
+        EdgeToEdge.enable(this);
+        setContentView(R.layout.activity_main);
 
-        // Ask the user for Wi-Fi / location permissions if not yet granted
-        requestPermissions();
+        if (!hasWifiPermissions()) requestWifiPermissions();
 
-        // ── Bind views ───────────────────────────────────────────────────────
         bindViews();
 
-        // ── Set up spinners for Row 2 / Row 3 schedule ───────────────────────
         setupScheduleSpinners();
 
-        // ── Set up scroll type / speed spinners ──────────────────────────────
         setupScrollSpeedSpinners();
 
-        // ── Apply input filters to the text fields in Row 2 & Row 3 ─────────
         applyInputFilters();
 
-        // ── Set up the collapsible messages section (msg2–msg5) ─────────────
         setupCollapsibleMessages();
 
-        // ── Set up the saved Wi-Fi device spinner ────────────────────────────
         initializeSavedWifiSpinner();
 
-        // ── Load saved devices from storage into the spinner ─────────────────
         loadSavedWifiDevices();
 
-        // ── Restore previously typed text into fields ────────────────────────
         loadSavedText();
 
-        // ── Wire up buttons ──────────────────────────────────────────────────
         setupButtons();
 
-        // ── Start pinging the ESP32 for status (begins after a 1-second delay)
-        handler.postDelayed(statusChecker, 1000);
     }
 
     /**
@@ -386,28 +307,21 @@ public class MainActivity extends AppCompatActivity {
         imgStatus      = findViewById(R.id.imgStatus);
     }
 
-    /**
-     * Wires button click listeners for the four main action buttons.
-     */
     private void setupButtons() {
         Button btnConnectSaveWifi = findViewById(R.id.btnConnectSaveWifi);
         Button btnWifiConfig      = findViewById(R.id.btnWifiConfig);
         Button btnSend            = findViewById(R.id.btnSend);
         Button btnClear           = findViewById(R.id.btnClear);
 
-        // Send: save current field values, then transmit them to the ESP32
         btnSend.setOnClickListener(v -> {
             saveText();
             sendToEsp();
         });
 
-        // Wi-Fi Config: open dialog to update ESP32's own Wi-Fi credentials
         btnWifiConfig.setOnClickListener(v -> showSettingsDialog());
 
-        // Connect & Save: scan for nearby Wi-Fi, choose one, and save its credentials
         btnConnectSaveWifi.setOnClickListener(v -> showConnectAndSaveDialog());
 
-        // Clear: tell the ESP32 to blank/clear its display
         btnClear.setOnClickListener(v -> clearEsp32());
     }
 
@@ -482,7 +396,6 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
-
     // =========================================================================
     //  LIFECYCLE — RESUME & PAUSE
     // =========================================================================
@@ -499,21 +412,23 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
 
-        // Wait 1.5 seconds to allow the system Wi-Fi state to settle
+        handler.removeCallbacks(statusChecker);
+        handler.postDelayed(statusChecker, 1000);
+
         handler.postDelayed(() -> {
 
-            currentConnectedSsid = getCurrentConnectedSsid();
+            if (activeWifiCallback == null) {
+                currentConnectedSsid = getCurrentConnectedSsid();
+            }
 
             if (!currentConnectedSsid.isEmpty()) {
 
-                // Only toast if we haven't already told the user about this network
                 if (!currentConnectedSsid.equals(lastToastSsid)) {
                     Toast.makeText(this,
                             "Connected to " + currentConnectedSsid, Toast.LENGTH_SHORT).show();
                     lastToastSsid = currentConnectedSsid;
                 }
 
-                // If this Wi-Fi is not in our saved list, suggest the user saves it
                 if (!isWifiAlreadySaved(currentConnectedSsid)) {
                     String hintKey = normalizeSsid(currentConnectedSsid);
                     if (!hintKey.isEmpty() && !hintKey.equals(lastNotSavedHintSsid)) {
@@ -536,6 +451,7 @@ public class MainActivity extends AppCompatActivity {
      */
     @Override
     protected void onPause() {
+        handler.removeCallbacks(statusChecker);   // no polling while in the background
         saveText();
         super.onPause();
     }
@@ -547,11 +463,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         cancelActiveWifiConnect();
-        handler.removeCallbacks(statusChecker);
-        handler.removeCallbacksAndMessages(null);
+        handler.removeCallbacksAndMessages(null);   // also removes statusChecker
+        http.dispatcher().cancelAll();              // drop in-flight calls
         super.onDestroy();
     }
-
 
     // =========================================================================
     //  SECTION 1 — SENDING DATA TO THE ESP32
@@ -566,14 +481,13 @@ public class MainActivity extends AppCompatActivity {
      *   - line3: edR3C1 + edR3C2 + spR3C3 (Row 3)
      *   - scroll: scroll direction (NONE / LEFT / RIGHT)
      *   - speed:  scroll speed (NONE / SLOW / MEDIUM / FAST)
-     *   - msg1:   fixed scroll message (always included)
-     *   - msg2–5: optional messages, included only if their checkbox is ticked
+     *   - msg1–5: message text if its checkbox is ticked, otherwise an EMPTY value,
+     *             so the display clears it instead of keeping the previously sent text
      * On success: imgStatus turns GREEN, text is saved locally.
      * On failure: imgStatus turns RED, a toast is shown.
      */
     private void sendToEsp() {
 
-        // Collect values from all input widgets
         String scroll = spScrollType.getSelectedItem() == null ? "NONE"
                 : spScrollType.getSelectedItem().toString();
 
@@ -591,12 +505,12 @@ public class MainActivity extends AppCompatActivity {
         appendParam(data, "line3",  line3);
         appendParam(data, "scroll", scroll);
         appendParam(data, "speed",  speed);
-        // Optional messages — only include if the user has ticked the checkbox
-        if (cbMsg1.isChecked()) appendParam(data, "msg1", edMsg1.getText().toString());
-        if (cbMsg2.isChecked()) appendParam(data, "msg2", edMsg2.getText().toString());
-        if (cbMsg3.isChecked()) appendParam(data, "msg3", edMsg3.getText().toString());
-        if (cbMsg4.isChecked()) appendParam(data, "msg4", edMsg4.getText().toString());
-        if (cbMsg5.isChecked()) appendParam(data, "msg5", edMsg5.getText().toString());
+        // Messages: an unticked message is sent as an empty string (not omitted)
+        appendParam(data, "msg1", cbMsg1.isChecked() ? edMsg1.getText().toString() : "");
+        appendParam(data, "msg2", cbMsg2.isChecked() ? edMsg2.getText().toString() : "");
+        appendParam(data, "msg3", cbMsg3.isChecked() ? edMsg3.getText().toString() : "");
+        appendParam(data, "msg4", cbMsg4.isChecked() ? edMsg4.getText().toString() : "");
+        appendParam(data, "msg5", cbMsg5.isChecked() ? edMsg5.getText().toString() : "");
 
         // Send via HTTP POST
         post(data.toString(), new Callback() {
@@ -604,6 +518,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     imgStatus.setColorFilter(Color.RED);
                     Toast.makeText(MainActivity.this, "Send failed", Toast.LENGTH_SHORT).show();
                 });
@@ -611,10 +526,13 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onResponse(@NonNull Call call, @NonNull Response response) {
+                final boolean ok = response.isSuccessful();
+                response.close();
                 runOnUiThread(() -> {
-                    if (response.isSuccessful()) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (ok) {
                         imgStatus.setColorFilter(Color.GREEN);
-                        saveText(); // persist the input so it survives app restarts
+                        saveText();
                         Toast.makeText(MainActivity.this, "Sent", Toast.LENGTH_SHORT).show();
                     } else {
                         imgStatus.setColorFilter(Color.RED);
@@ -636,17 +554,22 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                runOnUiThread(() ->
-                        Toast.makeText(MainActivity.this,
-                                "Device not reachable", Toast.LENGTH_SHORT).show());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(MainActivity.this,
+                            "Device not reachable", Toast.LENGTH_SHORT).show();
+                });
             }
 
             @Override
             public void onResponse(@NonNull Call call, @NonNull Response response) {
-                runOnUiThread(() ->
-                        Toast.makeText(MainActivity.this,
-                                response.isSuccessful() ? "Cleared" : "Clear Error",
-                                Toast.LENGTH_SHORT).show());
+                final boolean ok = response.isSuccessful();
+                response.close();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(MainActivity.this,
+                            ok ? "Cleared" : "Clear Error", Toast.LENGTH_SHORT).show();
+                });
             }
         });
     }
@@ -659,24 +582,34 @@ public class MainActivity extends AppCompatActivity {
      * This is called automatically every 3 seconds by statusChecker.
      */
     private void checkEspStatus() {
+        if (statusInFlight) return;
+        statusInFlight = true;
+
         Request req = new Request.Builder().url(ESP_HOST + "/status").build();
 
         http.newCall(req).enqueue(new Callback() {
 
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                runOnUiThread(() -> imgStatus.setColorFilter(Color.RED));
+                statusInFlight = false;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    imgStatus.setColorFilter(Color.RED);
+                });
             }
 
             @Override
             public void onResponse(@NonNull Call call, @NonNull Response response) {
-                runOnUiThread(() ->
-                        imgStatus.setColorFilter(
-                                response.isSuccessful() ? Color.GREEN : Color.RED));
+                final boolean ok = response.isSuccessful();
+                response.close();
+                statusInFlight = false;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    imgStatus.setColorFilter(ok ? Color.GREEN : Color.RED);
+                });
             }
         });
     }
-
 
     // =========================================================================
     //  SECTION 2 — SAVING & LOADING TEXT (SharedPreferences)
@@ -707,6 +640,8 @@ public class MainActivity extends AppCompatActivity {
                 .putBoolean("msg3_checked", cbMsg3.isChecked())
                 .putBoolean("msg4_checked", cbMsg4.isChecked())
                 .putBoolean("msg5_checked", cbMsg5.isChecked())
+                .putInt("scroll_pos", spScrollType.getSelectedItemPosition())
+                .putInt("speed_pos", spSpeed.getSelectedItemPosition())
                 .apply();
     }
 
@@ -734,9 +669,11 @@ public class MainActivity extends AppCompatActivity {
         cbMsg4.setChecked(sp.getBoolean("msg4_checked", false));
         cbMsg5.setChecked(sp.getBoolean("msg5_checked", false));
 
-        // Restore spinner selections for the schedule dropdowns
         setSpinnerSelection(spR2C3, sp.getString("r2c3", ""));
         setSpinnerSelection(spR3C3, sp.getString("r3c3", ""));
+
+        restoreSpinnerPosition(spScrollType, sp.getInt("scroll_pos", 0));
+        restoreSpinnerPosition(spSpeed, sp.getInt("speed_pos", 0));
     }
 
     /**
@@ -755,6 +692,14 @@ public class MainActivity extends AppCompatActivity {
                 spinner.setSelection(i);
                 return;
             }
+        }
+    }
+
+    /** Selects the given position if it is valid for the spinner's adapter. */
+    private void restoreSpinnerPosition(Spinner spinner, int position) {
+        if (spinner.getAdapter() != null
+                && position >= 0 && position < spinner.getAdapter().getCount()) {
+            spinner.setSelection(position);
         }
     }
 
@@ -783,8 +728,6 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
 
-                // Ignore the automatic selection on first load or while we're
-                // programmatically populating the spinner
                 if (isFirstSpinnerLoad || suppressSpinnerSelection) {
                     isFirstSpinnerLoad = false;
                     return;
@@ -794,14 +737,12 @@ public class MainActivity extends AppCompatActivity {
 
                 String selectedSsid = savedDeviceNames.get(position);
 
-                // Already on this network? No need to reconnect
                 if (normalizeSsid(selectedSsid).equals(normalizeSsid(currentConnectedSsid))) {
                     Toast.makeText(MainActivity.this,
                             "Already connected to " + selectedSsid, Toast.LENGTH_SHORT).show();
                     return;
                 }
 
-                // Look up the saved password and initiate connection
                 String password = savedDevicePasswords.getOrDefault(selectedSsid, "");
                 connectToSavedWifi(selectedSsid, password);
             }
@@ -819,7 +760,7 @@ public class MainActivity extends AppCompatActivity {
      * Duplicate SSIDs are merged — the last entry wins.
      */
     private void loadSavedWifiDevices() {
-        suppressSpinnerSelection = true; // prevent spinner events while we fill the list
+        suppressSpinnerSelection = true;
         savedDeviceNames.clear();
         savedDevicePasswords.clear();
 
@@ -828,7 +769,6 @@ public class MainActivity extends AppCompatActivity {
             String json = sp.getString(WIFI_PREF_KEY, "[]");
             JSONArray array = new JSONArray(json);
 
-            // Use a LinkedHashMap to deduplicate by SSID while preserving order
             LinkedHashMap<String, String> mergedBySsid = new LinkedHashMap<>();
             for (int i = 0; i < array.length(); i++) {
                 JSONObject obj = array.getJSONObject(i);
@@ -887,7 +827,7 @@ public class MainActivity extends AppCompatActivity {
             }
 
             sp.edit().putString(WIFI_PREF_KEY, array.toString()).apply();
-            loadSavedWifiDevices(); // refresh the spinner
+            loadSavedWifiDevices();
 
         } catch (Exception e) {
             Log.e(TAG, "Failed to save Wi-Fi device", e);
@@ -983,7 +923,6 @@ public class MainActivity extends AppCompatActivity {
         final boolean[] scanCallbackRegistered = {false};
         final boolean[] awaitingScanRefresh    = {false};
 
-        // Runnable to refresh the SSID list from the most recent scan results
         @SuppressLint("SetTextI18n") Runnable refreshScanListUi = () -> {
 
             if (!hasWifiPermissions()) {
@@ -991,18 +930,15 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
 
-            // Location must be ON for scan results to be populated on Android 10-12
             if (isLocationDisabled()) {
                 txtScanStatus.setText(
                         "Location services are OFF.\n"
-                        + "Enable location to scan Wi-Fi, or enter SSID manually.");
-                // Still try to show previously cached results
+                                + "Enable location to scan Wi-Fi, or enter SSID manually.");
             }
 
             scanSsids.clear();
             scanSsids.addAll(buildDedupedScanSsids(wm));
 
-            // Also add the currently connected network if it is not already listed
             String current = normalizeSsid(getCurrentConnectedSsid());
             if (!current.isEmpty() && !scanSsids.contains(current)) {
                 scanSsids.add(0, current);
@@ -1014,7 +950,6 @@ public class MainActivity extends AppCompatActivity {
 
             scanAdapter.notifyDataSetChanged();
 
-            // Try to restore the user's previous selection, else select current network
             String preserve = userSelectedSsid[0];
             if (!preserve.isEmpty()) {
                 int sel = scanSsids.indexOf(preserve);
@@ -1028,8 +963,8 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         };
+        dialogScanRefresh = refreshScanListUi;
 
-        // Callback that fires when the system finishes a Wi-Fi scan
         WifiManager.ScanResultsCallback scanCallback = new WifiManager.ScanResultsCallback() {
             @Override
             public void onScanResultsAvailable() {
@@ -1039,7 +974,6 @@ public class MainActivity extends AppCompatActivity {
             }
         };
 
-        // Remember what the user picks from the spinner
         spinnerSsids.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -1050,15 +984,13 @@ public class MainActivity extends AppCompatActivity {
             @Override public void onNothingSelected(AdapterView<?> parent) { }
         });
 
-        // Refresh button: request a new Wi-Fi scan
         btnRefreshScan.setOnClickListener(v -> {
             if (!hasWifiPermissions()) {
-                txtScanStatus.setText("Permission required for Wi‑Fi scan.");
-                requestPermissions();
+                txtScanStatus.setText("Permission required for Wi-Fi scan.");
+                requestWifiPermissions();
                 return;
             }
 
-            // Check if location services are enabled before attempting a scan
             if (isLocationDisabled()) {
                 promptToEnableLocation(txtScanStatus);
                 return;
@@ -1082,10 +1014,8 @@ public class MainActivity extends AppCompatActivity {
 
         dialog.setOnShowListener(d -> {
 
-            // Override positive button to validate before dismissing
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
 
-                // Manual SSID takes priority over spinner selection
                 String manual      = normalizeSsid(editManualSsid.getText().toString());
                 String fromSpinner = "";
                 int pos = spinnerSsids.getSelectedItemPosition();
@@ -1101,39 +1031,44 @@ public class MainActivity extends AppCompatActivity {
                             "Select or enter an SSID", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                // Wi-Fi must be ON before we can connect
+                if (!password.isEmpty() && (password.length() < 8 || password.length() > 63)) {
+                    Toast.makeText(MainActivity.this,
+                            "Wi-Fi password must be 8-63 characters", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+
                 if (!isWifiEnabled()) {
                     promptToEnableWifi();
                     return;
                 }
 
-                saveWifiDevice(ssid, password);
+                pendingSaveSsid = ssid;
+                pendingSavePassword = password;
                 connectToSavedWifi(ssid, password);
                 dialog.dismiss();
             });
 
-            // Populate the list right away if we have permission
             if (hasWifiPermissions()) {
-                // Also check if location services are enabled
+
                 if (isLocationDisabled()) {
                     txtScanStatus.setText(
                             "Location services are OFF.\n"
-                            + "Tap Refresh to enable location, or enter SSID manually.");
-                    // Still populate with whatever cached results are available
+                                    + "Tap Refresh to enable location, or enter SSID manually.");
+
                     refreshScanListUi.run();
-                    // Auto-prompt the user to enable location
+
                     promptToEnableLocation(txtScanStatus);
                 } else {
                     txtScanStatus.setText("Tap Refresh to update list.");
                     refreshScanListUi.run();
                 }
             } else {
-                txtScanStatus.setText("Permission required for Wi‑Fi scan.");
-                requestPermissions();
+                txtScanStatus.setText("Permission required for Wi-Fi scan.");
+                requestWifiPermissions();
             }
         });
 
-        // Clean up the scan callback when the dialog closes
+
         dialog.setOnDismissListener(d -> {
             if (scanCallbackRegistered[0]) {
                 try { wm.unregisterScanResultsCallback(scanCallback); }
@@ -1141,6 +1076,7 @@ public class MainActivity extends AppCompatActivity {
                 scanCallbackRegistered[0] = false;
             }
             awaitingScanRefresh[0] = false;
+            dialogScanRefresh = null;
         });
 
         dialog.show();
@@ -1165,18 +1101,18 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        cancelActiveWifiConnect(); // tear down any previous connection attempt
-
         if (!hasWifiPermissions()) {
             Toast.makeText(this, "Wi-Fi permission not granted", Toast.LENGTH_LONG).show();
-            requestPermissions();
+            requestWifiPermissions();
             return;
         }
+
+        cancelActiveWifiConnect();
 
         isWifiConnecting = true;
 
         try {
-            // Build the specifier that describes the target network
+
             WifiNetworkSpecifier.Builder specifierBuilder =
                     new WifiNetworkSpecifier.Builder().setSsid(ssid);
             if (password != null && !password.isEmpty()) {
@@ -1192,8 +1128,6 @@ public class MainActivity extends AppCompatActivity {
             ConnectivityManager cm =
                     (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
 
-            // 'connected[0]' prevents race conditions between onAvailable,
-            // onUnavailable, and the timeout firing at the same time.
             final boolean[] connected = {false};
 
             ConnectivityManager.NetworkCallback networkCallback =
@@ -1203,10 +1137,10 @@ public class MainActivity extends AppCompatActivity {
                         public void onAvailable(@NonNull Network network) {
                             super.onAvailable(network);
                             synchronized (connected) {
-                                if (connected[0]) return; // already handled
+                                if (connected[0]) return;
                                 connected[0] = true;
                             }
-                            cm.bindProcessToNetwork(network); // route all HTTP through this Wi-Fi
+                            cm.bindProcessToNetwork(network);
                             finishWifiConnect(true, ssid, null, cm, this);
                         }
 
@@ -1228,23 +1162,22 @@ public class MainActivity extends AppCompatActivity {
                                 wasConnected  = connected[0];
                                 connected[0] = false;
                             }
-                            if (!wasConnected) return; // lost before we ever connected — ignore
+                            if (!wasConnected) return;
                             handleWifiConnectionLost(ssid, cm, this);
                         }
                     };
 
             activeWifiCallback = networkCallback;
 
-            // Schedule a timeout in case neither onAvailable nor onUnavailable fires
             wifiConnectTimeoutRunnable = () -> {
                 synchronized (connected) {
-                    if (connected[0]) return; // success beat the timeout
+                    if (connected[0]) return;
                 }
                 finishWifiConnect(false, ssid,
                         "Connection to " + ssid + " timed out", cm, networkCallback);
             };
 
-            handler.postDelayed(wifiConnectTimeoutRunnable, WIFI_CONNECT_TIMEOUT_MS);
+            handler.postDelayed(wifiConnectTimeoutRunnable, WIFI_CONNECT_TIMEOUT_MS + 2_000L);
 
             cm.requestNetwork(networkRequest, networkCallback, WIFI_CONNECT_TIMEOUT_MS);
 
@@ -1275,7 +1208,9 @@ public class MainActivity extends AppCompatActivity {
                                    ConnectivityManager cm,
                                    ConnectivityManager.NetworkCallback callback) {
         runOnUiThread(() -> {
-            // Always cancel the timeout on any outcome
+
+            if (callback != activeWifiCallback) return;
+
             if (wifiConnectTimeoutRunnable != null) {
                 handler.removeCallbacks(wifiConnectTimeoutRunnable);
                 wifiConnectTimeoutRunnable = null;
@@ -1283,17 +1218,24 @@ public class MainActivity extends AppCompatActivity {
             isWifiConnecting = false;
 
             if (success) {
-                // Keep activeWifiCallback registered — the connection depends on it
+
                 currentConnectedSsid = ssid;
+
+                if (pendingSaveSsid != null && pendingSaveSsid.equals(ssid)) {
+                    saveWifiDevice(pendingSaveSsid, pendingSavePassword);
+                }
+                pendingSaveSsid = null;
+                pendingSavePassword = null;
+
                 Toast.makeText(MainActivity.this,
                         "Connected to " + ssid, Toast.LENGTH_SHORT).show();
             } else {
-                // Clean up callback and network binding on failure
-                if (callback != null && callback == activeWifiCallback) {
-                    try { cm.unregisterNetworkCallback(callback); }
-                    catch (Throwable ignored) { }
-                    activeWifiCallback = null;
-                }
+                pendingSaveSsid = null;
+                pendingSavePassword = null;
+
+                try { cm.unregisterNetworkCallback(callback); }
+                catch (Throwable ignored) { }
+                activeWifiCallback = null;
                 try { cm.bindProcessToNetwork(null); }
                 catch (Throwable ignored) { }
 
@@ -1373,22 +1315,21 @@ public class MainActivity extends AppCompatActivity {
      * @param wm            The WifiManager.
      * @param txtScanStatus A TextView to show status messages to the user.
      */
+    @SuppressWarnings("deprecation")
     @SuppressLint({"MissingPermission", "deprecation", "SetTextI18n"})
     private void triggerWifiScan(WifiManager wm, TextView txtScanStatus) {
         if (!hasWifiPermissions()) {
             Toast.makeText(this,
-                    "Location / Nearby Wi‑Fi permission required to scan",
+                    "Location / Nearby Wi-Fi permission required to scan",
                     Toast.LENGTH_LONG).show();
-            requestPermissions();
+            requestWifiPermissions();
             return;
         }
 
-        // Location services must be ON for Wi-Fi scanning to work on Android 10-12,
-        // and on some Android 13+ OEM implementations. Check before attempting the scan.
         if (isLocationDisabled()) {
             txtScanStatus.setText(
                     "Location services are OFF. Wi-Fi scan will not work.\n"
-                    + "Enable location in device settings or enter SSID manually.");
+                            + "Enable location in device settings or enter SSID manually.");
             promptToEnableLocation(txtScanStatus);
             return;
         }
@@ -1416,7 +1357,7 @@ public class MainActivity extends AppCompatActivity {
         ArrayList<String> out = new ArrayList<>();
 
         try {
-            // Build a map: SSID → best (highest) signal level seen
+
             Map<String, Integer> bestLevelBySsid = new LinkedHashMap<>();
 
             for (ScanResult r : wm.getScanResults()) {
@@ -1457,11 +1398,10 @@ public class MainActivity extends AppCompatActivity {
             String ssid = wifiInfo.getSSID();
             if (ssid == null) return "";
 
-            // Android wraps SSIDs in quotes; "<unknown ssid>" means not connected
             if (ssid.equalsIgnoreCase("<unknown ssid>")
                     || "\"<unknown ssid>\"".equalsIgnoreCase(ssid)) return "";
 
-            return normalizeSsid(ssid.replace("\"", ""));
+            return normalizeSsid(ssid);
 
         } catch (Exception e) {
             return "";
@@ -1505,12 +1445,20 @@ public class MainActivity extends AppCompatActivity {
                     String newSsid     = normalizeSsid(newSsidInput.getText().toString());
                     String newPassword = newPasswordInput.getText().toString().trim();
 
-                    if (!newSsid.isEmpty() && !newPassword.isEmpty()) {
-                        showConfirmPopup(newSsid, newPassword); // ask user to confirm
-                    } else {
+                    if (newSsid.isEmpty() || newPassword.isEmpty()) {
                         Toast.makeText(this,
                                 "Please enter both SSID and Password",
                                 Toast.LENGTH_SHORT).show();
+                    } else if (newSsid.length() > 32) {
+                        Toast.makeText(this,
+                                "SSID can be at most 32 characters",
+                                Toast.LENGTH_SHORT).show();
+                    } else if (newPassword.length() < 8 || newPassword.length() > 63) {
+                        Toast.makeText(this,
+                                "Password must be 8-63 characters",
+                                Toast.LENGTH_SHORT).show();
+                    } else {
+                        showConfirmPopup(newSsid, newPassword);
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -1546,8 +1494,12 @@ public class MainActivity extends AppCompatActivity {
      * @param password New password for the ESP32 to remember.
      */
     private void confirmWifiCredentials(String ssid, String password) {
-        String oldSsid    = currentConnectedSsid;
-        String configUrl  = ESP_HOST + "/setwifi?ssid=" + ssid + "&pass=" + password;
+        String oldSsid = currentConnectedSsid;
+
+        HttpUrl configUrl = HttpUrl.get(ESP_HOST + "/setwifi").newBuilder()
+                .addQueryParameter("ssid", ssid)
+                .addQueryParameter("pass", password)
+                .build();
 
         Request configRequest = new Request.Builder().url(configUrl).build();
 
@@ -1555,26 +1507,31 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                runOnUiThread(() ->
-                        Toast.makeText(MainActivity.this,
-                                "Failed: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(MainActivity.this,
+                            "Failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
             }
-
             @Override
             public void onResponse(@NonNull Call call, @NonNull Response response) {
+                final boolean ok = response.isSuccessful();
+                final int code = response.code();
+                response.close();
                 runOnUiThread(() -> {
-                    if (response.isSuccessful()) {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (ok) {
                         updateWifiDevice(oldSsid, ssid, password);
 
                         new AlertDialog.Builder(MainActivity.this)
                                 .setTitle("Success")
-                                .setMessage("Wi‑Fi updated successfully.\n\n"
-                                        + "Now reconnect once from Wi‑Fi settings.")
+                                .setMessage("Wi-Fi updated successfully.\n\n"
+                                        + "Now reconnect once from Wi-Fi settings.")
                                 .setPositiveButton("OK", null)
                                 .show();
                     } else {
                         Toast.makeText(MainActivity.this,
-                                "Error: " + response.code(), Toast.LENGTH_SHORT).show();
+                                "Error: " + code, Toast.LENGTH_SHORT).show();
                     }
                 });
             }
@@ -1588,12 +1545,12 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * Requests the permissions needed to scan and connect to Wi-Fi networks.
-     * On Android 13+ (TIRAMISU): requires NEARBY_WIFI_DEVICES.
-     * On older Android:           requires ACCESS_COARSE_LOCATION or ACCESS_FINE_LOCATION.
-     * These permissions are needed because Wi-Fi scanning can reveal the user's location.
-     * The system shows a permission popup to the user.
+     * Location permissions are needed on Android 10-12 (scan results and the connected
+     * SSID require FINE location); on Android 13+ NEARBY_WIFI_DEVICES is added.
+     * COARSE and FINE are requested together, as Android 12+ requires.
+     * The answer arrives in permissionLauncher's callback.
      */
-    private void requestPermissions() {
+    private void requestWifiPermissions() {
         ArrayList<String> permissions = new ArrayList<>();
         permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
         permissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
@@ -1602,8 +1559,7 @@ public class MainActivity extends AppCompatActivity {
             permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES);
         }
 
-        ActivityCompat.requestPermissions(
-                this, permissions.toArray(new String[0]), 1001);
+        permissionLauncher.launch(permissions.toArray(new String[0]));
     }
 
     /**
@@ -1612,37 +1568,33 @@ public class MainActivity extends AppCompatActivity {
      * @return true if the necessary permission is granted; false otherwise.
      */
     private boolean hasWifiPermissions() {
+        boolean fine = ActivityCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            return ActivityCompat.checkSelfPermission(
+            // Android 13+: NEARBY_WIFI_DEVICES (or fine location) unlocks scan results
+            return fine || ActivityCompat.checkSelfPermission(
                     this, Manifest.permission.NEARBY_WIFI_DEVICES)
                     == PackageManager.PERMISSION_GRANTED;
-        } else {
-            return ActivityCompat.checkSelfPermission(
-                    this, Manifest.permission.ACCESS_COARSE_LOCATION)
-                    == PackageManager.PERMISSION_GRANTED
-                    || ActivityCompat.checkSelfPermission(
-                    this, Manifest.permission.ACCESS_FINE_LOCATION)
-                    == PackageManager.PERMISSION_GRANTED;
         }
+        // Android 10-12 (minSdk is 30): getScanResults() and getSSID() need FINE
+        // location. COARSE alone is not enough and would fail with a SecurityException.
+        return fine;
     }
 
-    /*
-     * Checks whether the device's location services (GPS or Network provider) are enabled.
+    /**
+     * Checks whether the device's location services are switched OFF.
      * Wi-Fi scanning on Android 10-12 REQUIRES location services to be turned on at the
-     * system level, even if the app has the location permission. On Android 13+ with the
-     * NEARBY_WIFI_DEVICES permission and neverForLocation flag, location is optional for
-     * scanning, but some OEMs still require it. This method provides a reliable check.
-     * @return true if at least one location provider (GPS or Network) is enabled.
+     * system level, even if the app has the location permission.
+     * @return true if location services are OFF.
      */
-    /** Returns true if location services are OFF (no GPS or network provider enabled). */
     private boolean isLocationDisabled() {
         try {
             LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) return false;
-            return lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                    || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+            return lm == null || !lm.isLocationEnabled(); // API 28+, minSdk is 30
         } catch (Exception e) {
-            return false;
+            return true;
         }
     }
 
@@ -1699,7 +1651,7 @@ public class MainActivity extends AppCompatActivity {
                     if (txtScanStatus != null) {
                         txtScanStatus.setText(
                                 "Location is OFF. Wi-Fi scan may not work.\n"
-                                + "Enter SSID manually or enable location in device settings.");
+                                        + "Enter SSID manually or enable location in device settings.");
                     }
                 })
                 .show();
@@ -1741,14 +1693,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Performs minimal URL encoding on a string.
-     * Replaces the most common characters that break URL query strings.
-     * Characters encoded: space → %20, & → %26, = → %3D, + → %2B
+     * Percent-encodes the characters that would break the key=value&key=value body.
+     * Characters encoded: % → %25, space → %20, & → %26, = → %3D, + → %2B
+     * NOTE: '%' is encoded first (otherwise the '%' of later escapes would be re-encoded),
+     * so the receiving firmware must decode %25 (i.e. any %XX), not only %20.
      * @param s The string to encode.
      * @return The URL-safe version of the string.
      */
     private String urlEncode(String s) {
-        return s.replace(" ", "%20")
+        return s.replace("%", "%25")
+                .replace(" ", "%20")
                 .replace("&", "%26")
                 .replace("=", "%3D")
                 .replace("+", "%2B");
